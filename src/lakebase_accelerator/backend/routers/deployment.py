@@ -1,60 +1,19 @@
-"""Deployment endpoints: autoscaling sizing recommendation + (next) project /
-synced-table provisioning via ``w.postgres``.
-
-Currently implements the pure-computation sizing recommendation. Project/branch/
-endpoint creation and synced-table provisioning are added next (they create real,
-billable resources, so they are built and verified deliberately).
+"""Deployment endpoints: Lakebase Autoscaling project / synced-table provisioning
+via ``w.postgres`` (project + branch + endpoint creation, synced-table creation,
+source-table size measurement). These create real, billable resources, so they are
+built and verified deliberately. CU sizing is done in the external Lakebase Autoscaling
+Calculator (linked from the UI), not in-app.
 """
 
 from __future__ import annotations
 
-from fastapi import Request
 from pydantic import BaseModel, Field
 
 from ..core import create_router, logger
 from ..deps import EffectiveClient
-from ..services import deployment, sizing
+from ..services import deployment
 
 router = create_router()
-
-
-class SizingIn(BaseModel):
-    bulk_writes_per_second: float = Field(default=0, ge=0)
-    continuous_writes_per_second: float = Field(default=0, ge=0)
-    reads_per_second: float = Field(default=0, ge=0)
-
-
-class SizingOut(BaseModel):
-    bulk_cu: float
-    continuous_cu: float
-    read_cu: float
-    total_cu: float
-    recommended_min_cu: float
-    recommended_max_cu: float
-    rationale: str
-
-
-@router.post(
-    "/deployment/recommend-size",
-    response_model=SizingOut,
-    operation_id="recommendSize",
-)
-def recommend_size(req: SizingIn) -> SizingOut:
-    """Recommend an autoscaling min/max CU range for the described workload."""
-    r = sizing.recommend_cu(
-        bulk_writes_per_second=req.bulk_writes_per_second,
-        continuous_writes_per_second=req.continuous_writes_per_second,
-        reads_per_second=req.reads_per_second,
-    )
-    return SizingOut(
-        bulk_cu=r.bulk_cu,
-        continuous_cu=r.continuous_cu,
-        read_cu=r.read_cu,
-        total_cu=r.total_cu,
-        recommended_min_cu=r.recommended_min_cu,
-        recommended_max_cu=r.recommended_max_cu,
-        rationale=r.rationale,
-    )
 
 
 # --- New-project creation ----------------------------------------------------
@@ -174,6 +133,8 @@ class TableSizeOut(BaseModel):
     uncompressed_bytes: int
     size_mb: float
     message: str
+    row_count: int = 0
+    avg_row_bytes: float = 0.0
 
 
 @router.post(
@@ -187,6 +148,7 @@ def get_table_size(req: TableSizeIn, ws: EffectiveClient) -> TableSizeOut:
         r = deployment.get_table_uncompressed_size(ws, req.table_full_name, req.warehouse_id)
         return TableSizeOut(
             ok=r.ok, uncompressed_bytes=r.uncompressed_bytes, size_mb=r.size_mb, message=r.message,
+            row_count=r.row_count, avg_row_bytes=r.avg_row_bytes,
         )
     except Exception as e:  # noqa: BLE001
         logger.info(f"get_table_size failed for {req.table_full_name}: {e}")
@@ -294,50 +256,3 @@ def create_synced_table(req: SyncTableIn, ws: EffectiveClient) -> OpResultOut:
     except Exception as e:  # noqa: BLE001
         logger.info(f"create_synced_table failed: {e}")
         return OpResultOut(ok=False, detail=str(e))
-
-
-class SyncStatusIn(BaseModel):
-    # Three-part UC name (the target_uc_name / synced_table_id used at creation).
-    target_uc_name: str
-
-
-class SyncStatusOut(BaseModel):
-    ok: bool
-    name: str
-    exists: bool = False
-    detailed_state: str | None = None
-    kind: str = "unknown"  # ok | syncing | failed | unknown
-    pipeline_id: str | None = None
-    last_sync_time: str | None = None
-    message: str | None = None
-    error: str | None = None
-
-
-@router.post(
-    "/deployment/sync-status",
-    response_model=SyncStatusOut,
-    operation_id="getSyncedTableStatus",
-)
-def get_synced_table_status(
-    req: SyncStatusIn, request: Request, ws: EffectiveClient
-) -> SyncStatusOut:
-    """Read a synced table's live replication status (pipeline id, state, last sync).
-
-    Reads under the OBO user first. Some workspaces (e.g. Azure) enforce this
-    ``w.postgres.get_synced_table`` read against the ``all-apis`` scope, which the
-    forwarded user token can't carry (the Apps allowlist rejects ``all-apis``). In
-    that case we retry under the app service principal, whose M2M token holds the
-    broader scope. This is a read-only status check, so identity attribution doesn't
-    matter here.
-    """
-    r = deployment.get_synced_table_status(ws, req.target_uc_name)
-    if not r.ok and r.error and "all-apis" in r.error:
-        sp = getattr(request.app.state, "workspace_client", None)
-        if sp is not None and sp is not ws:
-            logger.info("sync-status: OBO token lacks all-apis scope; retrying as app SP")
-            r = deployment.get_synced_table_status(sp, req.target_uc_name)
-    return SyncStatusOut(
-        ok=r.ok, name=r.name, exists=r.exists, detailed_state=r.detailed_state,
-        kind=r.kind, pipeline_id=r.pipeline_id, last_sync_time=r.last_sync_time,
-        message=r.message, error=r.error,
-    )

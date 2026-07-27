@@ -24,6 +24,36 @@ router = create_router()
 
 class WorkspaceInfoOut(BaseModel):
     host: str | None = None
+    # True only when the signed-in (OBO) user's login is an @databricks.com address.
+    # Used to surface internal-only affordances (e.g. the Lakebase sizing calculator,
+    # an internal SA tool) — external app users never see them. This is a UI gate for
+    # an internal link, not a security boundary.
+    is_databricks_internal: bool = False
+
+
+# Domain that marks a user as a Databricks employee.
+_INTERNAL_EMAIL_DOMAIN = "@databricks.com"
+
+
+def _is_databricks_internal(ws: EffectiveClient) -> bool:
+    """Best-effort check of whether the signed-in user has a Databricks email.
+
+    Reads the OBO user's identity; any failure (no identity, service principal,
+    lookup error) is treated as *not* internal so the gated feature stays hidden.
+    """
+    try:
+        me = ws.current_user.me()
+    except Exception:  # noqa: BLE001 - never let identity lookup break the page
+        return False
+    login = (getattr(me, "user_name", None) or "").strip().lower()
+    if login.endswith(_INTERNAL_EMAIL_DOMAIN):
+        return True
+    # Fall back to the SCIM emails list if user_name isn't an address.
+    for e in (getattr(me, "emails", None) or []):
+        val = (getattr(e, "value", None) or "").strip().lower()
+        if val.endswith(_INTERNAL_EMAIL_DOMAIN):
+            return True
+    return False
 
 
 @router.get(
@@ -32,9 +62,16 @@ class WorkspaceInfoOut(BaseModel):
     operation_id="getWorkspaceInfo",
 )
 def get_workspace_info(ws: EffectiveClient) -> WorkspaceInfoOut:
-    """Return the workspace URL, used to deep-link into Catalog Explorer / native dialogs."""
+    """Return the workspace URL + whether the caller is a Databricks employee.
+
+    ``host`` deep-links into Catalog Explorer / native dialogs; ``is_databricks_internal``
+    gates internal-only UI (the sizing calculator link).
+    """
     host = getattr(ws.config, "host", None)
-    return WorkspaceInfoOut(host=host.rstrip("/") if host else None)
+    return WorkspaceInfoOut(
+        host=host.rstrip("/") if host else None,
+        is_databricks_internal=_is_databricks_internal(ws),
+    )
 
 
 class ProjectOut(BaseModel):

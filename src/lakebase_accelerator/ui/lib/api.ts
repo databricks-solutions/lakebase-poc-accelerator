@@ -138,7 +138,9 @@ export interface HistoryArchiveIn {
 }
 export interface HistoryArchiveOut {
     error?: string | null;
+    grant_sql?: string | null;
     inserted?: number;
+    message?: string | null;
     ok: boolean;
 }
 export interface HistoryConnIn {
@@ -422,20 +424,6 @@ export interface SetCuIn {
     max_cu: number;
     min_cu: number;
 }
-export interface SizingIn {
-    bulk_writes_per_second?: number;
-    continuous_writes_per_second?: number;
-    reads_per_second?: number;
-}
-export interface SizingOut {
-    bulk_cu: number;
-    continuous_cu: number;
-    rationale: string;
-    read_cu: number;
-    recommended_max_cu: number;
-    recommended_min_cu: number;
-    total_cu: number;
-}
 export interface SyncCheckIn {
     scheduling_policy?: string;
     source_table_full_name: string;
@@ -448,20 +436,6 @@ export interface SyncCheckOut {
     ok: boolean;
     table_exists: boolean;
     verified: boolean;
-}
-export interface SyncStatusIn {
-    target_uc_name: string;
-}
-export interface SyncStatusOut {
-    detailed_state?: string | null;
-    error?: string | null;
-    exists?: boolean;
-    kind?: string;
-    last_sync_time?: string | null;
-    message?: string | null;
-    name: string;
-    ok: boolean;
-    pipeline_id?: string | null;
 }
 export interface SyncTableIn {
     branch?: string | null;
@@ -478,8 +452,10 @@ export interface TableSizeIn {
     warehouse_id: string;
 }
 export interface TableSizeOut {
+    avg_row_bytes?: number;
     message: string;
     ok: boolean;
+    row_count?: number;
     size_mb: number;
     uncompressed_bytes: number;
 }
@@ -547,6 +523,7 @@ export interface WarehouseOut {
 }
 export interface WorkspaceInfoOut {
     host?: string | null;
+    is_databricks_internal?: boolean;
 }
 export const getRunCost = async (data: RunCostIn, options?: RequestInit): Promise<{
     data: RunCostOut;
@@ -838,42 +815,6 @@ export function useGetProjectInfoSuspense<TData = {
         ...options?.query
     });
 }
-export const recommendSize = async (data: SizingIn, options?: RequestInit): Promise<{
-    data: SizingOut;
-}> =>{
-    const res = await fetch("/api/deployment/recommend-size", {
-        ...options,
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            ...options?.headers
-        },
-        body: JSON.stringify(data)
-    });
-    if (!res.ok) {
-        const body = await res.text();
-        let parsed: unknown;
-        try {
-            parsed = JSON.parse(body);
-        } catch  {
-            parsed = body;
-        }
-        throw new ApiError(res.status, res.statusText, parsed);
-    }
-    return {
-        data: await res.json()
-    };
-};
-export function useRecommendSize(options?: {
-    mutation?: UseMutationOptions<{
-        data: SizingOut;
-    }, ApiError, SizingIn>;
-}) {
-    return useMutation({
-        mutationFn: (data)=>recommendSize(data),
-        ...options?.mutation
-    });
-}
 export const setEndpointCu = async (data: SetCuIn, options?: RequestInit): Promise<{
     data: OpResultOut;
 }> =>{
@@ -943,42 +884,6 @@ export function useCreateSyncedTable(options?: {
 }) {
     return useMutation({
         mutationFn: (data)=>createSyncedTable(data),
-        ...options?.mutation
-    });
-}
-export const getSyncedTableStatus = async (data: SyncStatusIn, options?: RequestInit): Promise<{
-    data: SyncStatusOut;
-}> =>{
-    const res = await fetch("/api/deployment/sync-status", {
-        ...options,
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            ...options?.headers
-        },
-        body: JSON.stringify(data)
-    });
-    if (!res.ok) {
-        const body = await res.text();
-        let parsed: unknown;
-        try {
-            parsed = JSON.parse(body);
-        } catch  {
-            parsed = body;
-        }
-        throw new ApiError(res.status, res.statusText, parsed);
-    }
-    return {
-        data: await res.json()
-    };
-};
-export function useGetSyncedTableStatus(options?: {
-    mutation?: UseMutationOptions<{
-        data: SyncStatusOut;
-    }, ApiError, SyncStatusIn>;
-}) {
-    return useMutation({
-        mutationFn: (data)=>getSyncedTableStatus(data),
         ...options?.mutation
     });
 }

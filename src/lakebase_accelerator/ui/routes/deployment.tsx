@@ -11,7 +11,6 @@ import {
   CheckCircle2,
   AlertTriangle,
   ExternalLink,
-  RefreshCw,
 } from "lucide-react";
 
 import { PageHeader } from "@/components/page-header";
@@ -33,20 +32,17 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
-  useRecommendSize,
   useCreateProject,
   useGetProjectInfo,
   useListLakebaseProjects,
   useListLakebaseBranches,
   useCreateSyncedTable,
   useCheckSyncRequirements,
-  useGetSyncedTableStatus,
   useGetTableSize,
   useListWarehouses,
   useGetWorkspaceInfo,
-  type SizingOut,
   type SyncCheckOut,
-  type SyncStatusOut,
+  type TableSizeOut,
 } from "@/lib/api";
 
 export const Route = createFileRoute("/deployment")({
@@ -103,10 +99,8 @@ interface SyncRow {
   check?: SyncCheckOut;
   // Persistent result of the last create attempt (shown inline, not as a toast).
   result?: { ok: boolean; detail: string };
-  // Last uncompressed-size measurement of the source table.
-  size?: { ok: boolean; message: string };
-  // Live replication status of the synced table (pipeline id, state, last sync).
-  status?: SyncStatusOut;
+  // Last uncompressed-size measurement of the source table (size, row count, avg row size).
+  size?: TableSizeOut;
 }
 
 const emptyRow: SyncRow = {
@@ -130,6 +124,11 @@ const sampleRow: SyncRow = {
   primary_key_columns: "ss_item_sk,ss_ticket_number",
   scheduling_policy: "SNAPSHOT",
 };
+
+// Official Lakebase Autoscaling Calculator (Databricks-internal SA tool). "Make a copy"
+// to fill in a customer's workload and get a CU/cost estimate. Surfaced internal-only.
+const LAKEBASE_CALCULATOR_URL =
+  "https://docs.google.com/spreadsheets/d/1wX4ZMpTxH6Zd6JNaNY-m3yND_yS6eGn6E-Iq-u92pzY/edit";
 
 function InfoTip({ text }: { text: string }) {
   return (
@@ -194,33 +193,19 @@ function DeploymentPage() {
 // --- Create new project ------------------------------------------------------
 
 function CreateProjectFlow() {
-  const [reads, setReads] = useState(40000);
-  const [bulk, setBulk] = useState(50000);
-  const [cont, setCont] = useState(3000);
-  const [sizing, setSizing] = useState<SizingOut | null>(null);
-
   const [projectId, setProjectId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [minCu, setMinCu] = useState(0.5);
   const [maxCu, setMaxCu] = useState(4);
   const [createdProject, setCreatedProject] = useState<string | null>(null);
 
-  const recommend = useRecommendSize();
   const create = useCreateProject();
+  const { data: wsInfo } = useGetWorkspaceInfo();
+  // Internal-only: the Lakebase Autoscaling Calculator is a Databricks SA tool.
+  const isInternal = wsInfo?.data.is_databricks_internal ?? false;
 
   const spread = maxCu - minCu;
   const cuValid = maxCu >= minCu && spread <= 8 && minCu >= 0.5 && maxCu <= 32;
-
-  const onRecommend = async () => {
-    const res = await recommend.mutateAsync({
-      reads_per_second: reads,
-      bulk_writes_per_second: bulk,
-      continuous_writes_per_second: cont,
-    });
-    setSizing(res.data);
-    setMinCu(res.data.recommended_min_cu);
-    setMaxCu(res.data.recommended_max_cu);
-  };
 
   const onCreate = async () => {
     try {
@@ -244,54 +229,41 @@ function CreateProjectFlow() {
 
   return (
     <>
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Calculator className="h-4 w-4" /> 1. Size the compute
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div className="grid gap-2">
-              <LabelWithTip
-                label="Reads / sec"
-                tip="Peak read queries per second (SELECT QPS) the database must serve. Planning heuristic: ~10,000 reads/sec per CU."
-              />
-              <Input type="number" value={reads} onChange={(e) => setReads(Number(e.target.value))} />
-            </div>
-            <div className="grid gap-2">
-              <LabelWithTip
-                label="Bulk writes / sec"
-                tip="Rows/sec written in batch/bulk loads — reverse-ETL sync refreshes, large INSERT…SELECT. High sequential throughput: ~14,000 rows/sec per CU."
-              />
-              <Input type="number" value={bulk} onChange={(e) => setBulk(Number(e.target.value))} />
-            </div>
-            <div className="grid gap-2">
-              <LabelWithTip
-                label="Continuous writes / sec"
-                tip="Rows/sec from steady-state transactional writes (OLTP INSERT/UPDATE/DELETE). Lower per-CU throughput due to WAL + index maintenance: ~1,500 rows/sec per CU."
-              />
-              <Input type="number" value={cont} onChange={(e) => setCont(Number(e.target.value))} />
-            </div>
-          </div>
-          <Button onClick={onRecommend} disabled={recommend.isPending}>
-            {recommend.isPending ? "Calculating…" : "Recommend CU"}
-          </Button>
-          {sizing && (
-            <div className="rounded-lg border bg-muted/30 p-4">
-              <div className="text-2xl font-semibold">
-                {sizing.recommended_min_cu} – {sizing.recommended_max_cu} CU
-              </div>
-              <p className="mt-1 text-sm text-muted-foreground">{sizing.rationale}</p>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      {isInternal && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Calculator className="h-4 w-4" /> Size the compute
+              <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                Databricks internal
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 text-sm text-muted-foreground">
+            <p>
+              Estimate the Autoscaling CU range and cost with the Lakebase Autoscaling
+              Calculator (Databricks SA sizing tool). Make a copy, enter your data size,
+              peak QPS, and query type, then set Min / Max CU below to match.
+            </p>
+            <a
+              href={LAKEBASE_CALCULATOR_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-primary hover:underline"
+            >
+              Open the Lakebase Autoscaling Calculator <ExternalLink className="h-3 w-3" />
+            </a>
+            <p className="text-[11px]">
+              Internal only — hidden from external (non-Databricks) app users.
+            </p>
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <Database className="h-4 w-4" /> 2. Create the project
+            <Database className="h-4 w-4" /> Create the project
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -457,35 +429,19 @@ function defaultBranch(branches: string[]): string {
   return branches.find((b) => branchLabel(b) === "production") ?? branches[0] ?? "";
 }
 
-// Turn the raw SYNCED_TABLE_* enum into a short, human label.
-function syncStateLabel(state: string | null | undefined): string {
-  if (!state) return "Unknown";
-  return state
-    .replace(/^SYNCED_TABLE_/, "")
-    .toLowerCase()
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-// Color + wording per status bucket returned by the backend (ok | syncing | failed).
-const SYNC_STATUS_STYLES: Record<string, { dot: string; text: string }> = {
-  ok: { dot: "bg-emerald-500", text: "text-emerald-600 dark:text-emerald-400" },
-  syncing: { dot: "bg-amber-500 animate-pulse", text: "text-amber-600 dark:text-amber-400" },
-  failed: { dot: "bg-red-500", text: "text-red-600 dark:text-red-400" },
-  unknown: { dot: "bg-muted-foreground", text: "text-muted-foreground" },
-};
-
 function SyncSection({ projectLabel }: { projectLabel: string }) {
   const [rows, setRows] = useState<SyncRow[]>([{ ...sampleRow }]);
   const [warehouseId, setWarehouseId] = useState("");
   const createSync = useCreateSyncedTable();
   const checkReq = useCheckSyncRequirements();
-  const checkStatus = useGetSyncedTableStatus();
   const measureSize = useGetTableSize();
   const { data: whData, isLoading: whLoading } = useListWarehouses();
   const warehouses = whData?.data.warehouses ?? [];
   const { data: wsInfo } = useGetWorkspaceInfo();
   const host = wsInfo?.data.host;
+  // Internal-only affordances (the Lakebase sizing calculator is a Databricks SA tool)
+  // are shown only to signed-in @databricks.com users; external app users never see them.
+  const isInternal = wsInfo?.data.is_databricks_internal ?? false;
   // Branches of the target project, for the per-table branch picker.
   const { data: branchData } = useListLakebaseBranches({
     params: { project: projectLabel },
@@ -531,9 +487,11 @@ function SyncSection({ projectLabel }: { projectLabel: string }) {
         table_full_name: row.source_table_full_name,
         warehouse_id: warehouseId,
       });
-      update(i, { size: { ok: res.data.ok, message: res.data.message } });
+      update(i, { size: res.data });
     } catch (e) {
-      update(i, { size: { ok: false, message: String(e) } });
+      update(i, {
+        size: { ok: false, message: String(e), uncompressed_bytes: 0, size_mb: 0 },
+      });
     }
   };
 
@@ -554,21 +512,8 @@ function SyncSection({ projectLabel }: { projectLabel: string }) {
       // Persist the outcome inline (both success and error) so it doesn't vanish
       // like a toast — the user asked to see the message on the page.
       update(i, { result: { ok: res.data.ok, detail: res.data.detail } });
-      // Auto-pull the initial pipeline status right after a successful create.
-      if (res.data.ok) onCheckStatus(i);
     } catch (e) {
       update(i, { result: { ok: false, detail: String(e) } });
-    }
-  };
-
-  const onCheckStatus = async (i: number) => {
-    const row = rows[i];
-    update(i, { status: undefined });
-    try {
-      const res = await checkStatus.mutateAsync({ target_uc_name: row.target_uc_name });
-      update(i, { status: res.data });
-    } catch (e) {
-      update(i, { status: { ok: false, name: row.target_uc_name, exists: false, kind: "unknown", error: String(e) } });
     }
   };
 
@@ -819,7 +764,8 @@ function SyncSection({ projectLabel }: { projectLabel: string }) {
                 </div>
               )}
 
-              {/* Uncompressed source-table size, to inform Lakebase storage sizing. */}
+              {/* Uncompressed source-table size, to inform Lakebase storage sizing
+                  (and the calculator's Data Size input). */}
               <div className="space-y-2">
                 <Button
                   variant="secondary"
@@ -850,19 +796,70 @@ function SyncSection({ projectLabel }: { projectLabel: string }) {
                     </div>
                   </div>
                 )}
+
+                {/* Internal-only: link to the Lakebase Autoscaling Calculator (a Databricks
+                    SA tool). Gated on the signed-in user's @databricks.com email — external
+                    app users never see this. */}
+                {isInternal && (
+                  <div className="rounded-md border border-dashed p-3 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                        Databricks internal
+                      </span>
+                      <span className="font-medium text-foreground">Size CU &amp; cost with the Lakebase Autoscaling Calculator</span>
+                    </div>
+                    <p className="mt-1.5 text-muted-foreground">
+                      Databricks SA sizing tool. Make a copy, then enter data size, peak QPS,
+                      and query type to get a recommended Autoscaling CU range and cost.
+                      {row.size?.ok && row.size.uncompressed_bytes > 0 && (
+                        <>
+                          {" "}Measured data size ≈{" "}
+                          <span className="font-medium text-foreground">
+                            {(row.size.uncompressed_bytes / 1024 ** 3).toFixed(2)} GB
+                          </span>{" "}
+                          (uncompressed estimate — plug into the calculator's Data Size).
+                        </>
+                      )}
+                    </p>
+                    <a
+                      href={LAKEBASE_CALCULATOR_URL}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-2 inline-flex items-center gap-1 text-primary hover:underline"
+                    >
+                      Open the Lakebase Autoscaling Calculator <ExternalLink className="h-3 w-3" />
+                    </a>
+                    <p className="mt-2 text-[11px] text-muted-foreground">
+                      Internal only — this feature is hidden from external (non-Databricks) app users.
+                    </p>
+                  </div>
+                )}
               </div>
 
-              <Button
-                onClick={() => onSyncOne(i)}
-                disabled={
-                  createSync.isPending ||
-                  !row.source_table_full_name ||
-                  !row.target_uc_name ||
-                  (modeInfo.requiresCdf && row.check ? !row.check.ok : false)
-                }
-              >
-                {createSync.isPending ? "Creating…" : "Create synced table"}
-              </Button>
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <Button
+                  onClick={() => onSyncOne(i)}
+                  disabled={
+                    createSync.isPending ||
+                    !row.source_table_full_name ||
+                    !row.target_uc_name ||
+                    (modeInfo.requiresCdf && row.check ? !row.check.ok : false)
+                  }
+                >
+                  {createSync.isPending ? "Creating…" : "Create synced table"}
+                </Button>
+
+                {host && row.target_uc_name && exploreUrl(host, row.target_uc_name) && (
+                  <a
+                    href={exploreUrl(host, row.target_uc_name)!}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
+                  >
+                    Monitor sync in Catalog Explorer <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
 
               {row.result && (
                 <div
@@ -883,100 +880,6 @@ function SyncSection({ projectLabel }: { projectLabel: string }) {
                 </div>
               )}
 
-              {/* Live replication status: poll the Lakeflow pipeline behind the synced table. */}
-              <div className="space-y-2 border-t pt-4">
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => onCheckStatus(i)}
-                    disabled={checkStatus.isPending || !row.target_uc_name}
-                  >
-                    <RefreshCw
-                      className={`mr-1 h-4 w-4 ${checkStatus.isPending ? "animate-spin" : ""}`}
-                    />
-                    Check sync status
-                  </Button>
-                  <InfoTip text="Reads the synced table's Lakeflow pipeline state and last completed sync time. Poll this after creating (snapshot/triggered finish; continuous stays online)." />
-                  {host && row.target_uc_name && exploreUrl(host, row.target_uc_name) && (
-                    <a
-                      href={exploreUrl(host, row.target_uc_name)!}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                    >
-                      Monitor in Catalog Explorer <ExternalLink className="h-3 w-3" />
-                    </a>
-                  )}
-                </div>
-
-                {row.status && (
-                  <div className="rounded-md border p-3 text-xs">
-                    {row.status.error || !row.status.exists ? (
-                      <div className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                        <div className="space-y-1.5">
-                          <span className="whitespace-pre-wrap break-words">
-                            {row.status.error ?? "Synced table not found yet — it may still be provisioning."}
-                          </span>
-                          {host && exploreUrl(host, row.target_uc_name) && (
-                            <a
-                              href={exploreUrl(host, row.target_uc_name)!}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="flex items-center gap-1 text-primary hover:underline"
-                            >
-                              Monitor the sync in Catalog Explorer <ExternalLink className="h-3 w-3" />
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-1.5">
-                        <div
-                          className={`flex items-center gap-2 font-medium ${
-                            (SYNC_STATUS_STYLES[row.status.kind ?? "unknown"] ?? SYNC_STATUS_STYLES.unknown).text
-                          }`}
-                        >
-                          <span
-                            className={`h-2 w-2 rounded-full ${
-                              (SYNC_STATUS_STYLES[row.status.kind ?? "unknown"] ?? SYNC_STATUS_STYLES.unknown).dot
-                            }`}
-                          />
-                          {syncStateLabel(row.status.detailed_state)}
-                        </div>
-                        {row.status.last_sync_time && (
-                          <div className="text-muted-foreground">
-                            Last sync: {row.status.last_sync_time}
-                          </div>
-                        )}
-                        {row.status.message && (
-                          <div className="text-muted-foreground whitespace-pre-wrap break-words">
-                            {row.status.message}
-                          </div>
-                        )}
-                        {row.status.pipeline_id && (
-                          <div className="flex items-center gap-2 text-muted-foreground">
-                            <span>
-                              Pipeline <code>{row.status.pipeline_id}</code>
-                            </span>
-                            {host && (
-                              <a
-                                href={`${host}/pipelines/${row.status.pipeline_id}`}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-primary hover:underline"
-                              >
-                                Open in Lakeflow <ExternalLink className="h-3 w-3" />
-                              </a>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
             </div>
           );
         })}

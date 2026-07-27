@@ -26,7 +26,8 @@ function DocsPage() {
             </p>
             <p>
               What this app adds is everything <em>around</em> deployment that the platform doesn't:{" "}
-              <strong className="text-foreground">workload→CU sizing</strong>,{" "}
+              <strong className="text-foreground">source-table size measurement</strong> (to size CU via the
+              Lakebase Autoscaling Calculator),{" "}
               <strong className="text-foreground">concurrency / load testing</strong> (psycopg &amp; pgbench),
               and <strong className="text-foreground">Optimize</strong> — query-derived indexes plus live
               findings (sequential scans, cache-hit ratio, unused indexes). In short: the native UI deploys

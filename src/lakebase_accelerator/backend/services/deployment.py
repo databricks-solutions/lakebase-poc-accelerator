@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.errors import NotFound
 from databricks.sdk.service import postgres as pg
 
 from .lakebase_service import _resolve_project_name
@@ -69,6 +68,8 @@ class TableSize:
     uncompressed_bytes: int
     size_mb: float
     message: str
+    row_count: int = 0
+    avg_row_bytes: float = 0.0
 
 
 def get_table_uncompressed_size(
@@ -79,9 +80,10 @@ def get_table_uncompressed_size(
     Ported from the legacy cost estimator: ``sum(len(to_csv(struct(*))) + 32)``
     approximates each row's uncompressed byte size (the +32 is per-row overhead).
     This informs Lakebase storage sizing, since synced tables are stored uncompressed
-    in Postgres. Runs on the supplied warehouse using only the ``sql`` scope (still
-    governed by the user's UC permissions); ``table_full_name`` must be a validated
-    three-part name to keep it safe to interpolate.
+    in Postgres, and feeds the calculator's "Data Size" input. Alongside the total we
+    return the row count and the derived average row size. Runs on the supplied warehouse
+    using only the ``sql`` scope (still governed by the user's UC permissions);
+    ``table_full_name`` must be a validated three-part name to keep it safe to interpolate.
     """
     if not _TABLE_NAME_RE.match(table_full_name):
         return TableSize(
@@ -95,7 +97,8 @@ def get_table_uncompressed_size(
         )
     resp = ws.statement_execution.execute_statement(
         statement=(
-            "SELECT COALESCE(SUM(LEN(TO_CSV(STRUCT(*))) + 32), 0) AS uncompressed_bytes "
+            "SELECT COALESCE(SUM(LEN(TO_CSV(STRUCT(*))) + 32), 0) AS uncompressed_bytes, "
+            "COUNT(*) AS row_count "
             f"FROM {table_full_name}"
         ),
         warehouse_id=warehouse_id,
@@ -109,12 +112,27 @@ def get_table_uncompressed_size(
             message=f"Size query failed ({state}): {err}",
         )
     rows = (resp.result.data_array if resp.result else None) or []
-    raw = rows[0][0] if rows and rows[0] else 0
+    first = rows[0] if rows else []
+    raw = first[0] if first else 0
     total = int(raw) if raw is not None else 0
+    row_count = int(first[1]) if len(first) > 1 and first[1] is not None else 0
     size_mb = total / (1024**2)
+    avg_row_bytes = (total / row_count) if row_count else 0.0
+
+    message = (
+        f"{table_full_name}: {size_mb:,.2f} MB uncompressed "
+        f"({total:,} bytes) across {row_count:,} rows."
+    )
+    if avg_row_bytes:
+        message += (
+            f" Average row size ≈ {avg_row_bytes:,.0f} bytes "
+            f"({avg_row_bytes / 1024:.2f} KB)."
+        )
+
     return TableSize(
         ok=True, uncompressed_bytes=total, size_mb=size_mb,
-        message=f"{table_full_name}: {size_mb:,.2f} MB uncompressed ({total:,} bytes).",
+        message=message,
+        row_count=row_count, avg_row_bytes=avg_row_bytes,
     )
 
 
@@ -344,71 +362,3 @@ def create_synced_table(
     )
     result = op.wait()
     return result.name or target_uc_name
-
-
-# Map the raw SyncedTableState enum to a compact status bucket the UI can color:
-# "ok" (steady/online), "syncing" (provisioning or an update in flight), or "failed".
-_SYNCED_STATE_KIND = {
-    "SYNCED_TABLE_ONLINE": "ok",
-    "SYNCED_TABLE_ONLINE_NO_PENDING_UPDATE": "ok",
-    "SYNCED_TABLE_ONLINE_CONTINUOUS_UPDATE": "ok",
-    "SYNCED_TABLE_ONLINE_TRIGGERED_UPDATE": "syncing",
-    "SYNCED_TABLE_ONLINE_UPDATING_PIPELINE_RESOURCES": "syncing",
-    "SYNCED_TABLE_PROVISIONING": "syncing",
-    "SYNCED_TABLE_PROVISIONING_INITIAL_SNAPSHOT": "syncing",
-    "SYNCED_TABLE_PROVISIONING_PIPELINE_RESOURCES": "syncing",
-    "SYNCED_TABLE_OFFLINE": "failed",
-    "SYNCED_TABLE_OFFLINE_FAILED": "failed",
-    "SYNCED_TABLE_ONLINE_PIPELINE_FAILED": "failed",
-}
-
-
-@dataclass
-class SyncedTableStatusInfo:
-    ok: bool
-    name: str
-    exists: bool = False
-    detailed_state: Optional[str] = None  # raw SyncedTableState enum value
-    kind: str = "unknown"                 # ok | syncing | failed | unknown
-    pipeline_id: Optional[str] = None
-    last_sync_time: Optional[str] = None  # ISO-ish timestamp of the last completed sync
-    message: Optional[str] = None
-    error: Optional[str] = None
-
-
-def get_synced_table_status(ws: WorkspaceClient, name: str) -> SyncedTableStatusInfo:
-    """Read the live replication status of a synced table via ``w.postgres``.
-
-    ``name`` is the synced table's three-part UC name (the ``synced_table_id`` /
-    ``target_uc_name`` used at creation). Surfaces the Lakeflow pipeline id (so the UI
-    can deep-link to it), the detailed state, and the last completed sync time.
-    """
-    if not _TABLE_NAME_RE.match(name):
-        return SyncedTableStatusInfo(
-            ok=False, name=name, error="name must be a three-part UC name catalog.schema.table"
-        )
-    try:
-        st = ws.postgres.get_synced_table(name=name)
-    except NotFound:
-        # Not created yet (or wrong name). Let the UI show its "still provisioning" hint.
-        return SyncedTableStatusInfo(ok=True, name=name, exists=False)
-    except Exception as e:  # noqa: BLE001
-        return SyncedTableStatusInfo(ok=False, name=name, exists=False, error=str(e))
-
-    status = st.status
-    if status is None:
-        return SyncedTableStatusInfo(ok=True, name=st.name or name, exists=True, kind="unknown")
-
-    raw_state = status.detailed_state
-    state_str = raw_state.value if hasattr(raw_state, "value") else (str(raw_state) if raw_state else None)
-    last_sync = getattr(status, "last_sync_time", None)
-    return SyncedTableStatusInfo(
-        ok=True,
-        name=st.name or name,
-        exists=True,
-        detailed_state=state_str,
-        kind=_SYNCED_STATE_KIND.get(state_str or "", "unknown"),
-        pipeline_id=status.pipeline_id,
-        last_sync_time=str(last_sync) if last_sync else None,
-        message=status.message,
-    )

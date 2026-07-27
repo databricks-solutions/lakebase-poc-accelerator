@@ -67,6 +67,8 @@ class HistoryEnableOut(BaseModel):
 class HistoryArchiveOut(BaseModel):
     ok: bool
     inserted: int = 0
+    message: str | None = None
+    grant_sql: str | None = None
     error: str | None = None
 
 
@@ -129,6 +131,30 @@ def _sp_identity(request: Request) -> str:
     except Exception as e:  # noqa: BLE001
         logger.info(f"history: could not resolve SP identity: {e}")
         return "<app-service-principal>"
+
+
+def _sp_connect_help(e: Exception, request: Request, schema_name: str, database: str) -> tuple[str, str] | None:
+    """Layer-1 provisioning guidance for an SP-can't-connect failure.
+
+    If ``e`` is a connection/authentication failure (the SP has no OAuth role in this
+    project yet, so Postgres rejects the token as "password authentication failed"),
+    return ``(message, grant_sql)`` — the exact role-creation + owned-schema SQL a
+    project owner runs. Returns ``None`` for any other error, which callers surface
+    verbatim.
+
+    This mirrors the Layer-1 branch in :func:`enable_lakebase_history` so every write
+    path — run archive and query-library save, for both psycopg and pgbench runs —
+    surfaces the fix instead of a bare driver error.
+    """
+    if not isinstance(e, psycopg.OperationalError):
+        return None
+    sp = _sp_identity(request)
+    message = (
+        f"The app service principal ({sp}) has no role in this project, so it can't connect. "
+        f"A project owner must provision a least-privilege role + owned schema (below), or keep "
+        f"runs in this browser, which needs no setup."
+    )
+    return message, history.provisioning_sql(sp, schema_name, database, include_role=True)
 
 
 @router.post("/history/lakebase/enable", response_model=HistoryEnableOut, operation_id="enableLakebaseHistory")
@@ -198,6 +224,9 @@ def archive_lakebase_history(req: HistoryArchiveIn, request: Request, ws: Effect
         return HistoryArchiveOut(ok=False, error="No runs to archive.")
     try:
         creds = _sp_creds(req, request)
+    except Exception as e:  # noqa: BLE001
+        return HistoryArchiveOut(ok=False, error=str(e))
+    try:
         inserted = history.save_runs(
             creds,
             req.schema_name,
@@ -208,6 +237,9 @@ def archive_lakebase_history(req: HistoryArchiveIn, request: Request, ws: Effect
         return HistoryArchiveOut(ok=True, inserted=inserted)
     except Exception as e:  # noqa: BLE001
         logger.info(f"history archive failed: {e}")
+        if help := _sp_connect_help(e, request, req.schema_name, creds.database):
+            message, grant_sql = help
+            return HistoryArchiveOut(ok=False, message=message, grant_sql=grant_sql, error=str(e))
         return HistoryArchiveOut(ok=False, error=str(e))
 
 
@@ -309,6 +341,9 @@ def save_lakebase_query_set(req: SavedQuerySaveIn, request: Request, ws: Effecti
         return SavedQuerySaveOut(ok=True, id=set_id)
     except Exception as e:  # noqa: BLE001
         logger.info(f"save query set failed: {e}")
+        if help := _sp_connect_help(e, request, req.schema_name, creds.database):
+            message, grant_sql = help
+            return SavedQuerySaveOut(ok=False, message=message, grant_sql=grant_sql, error=str(e))
         return SavedQuerySaveOut(ok=False, error=str(e))
 
 

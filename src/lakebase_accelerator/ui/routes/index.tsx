@@ -13,7 +13,7 @@ const STEPS = [
   {
     icon: Database,
     title: "1. Size & deploy",
-    body: "Get a workload→CU sizing recommendation, then sync tables in bulk — or jump to the native Databricks dialog for a rich single-table sync.",
+    body: "Measure your source table's size, size CU with the Lakebase Autoscaling Calculator, then sync tables in bulk — or jump to the native Databricks dialog for a rich single-table sync.",
     to: "/deployment",
     cta: "Open Deployment",
   },
